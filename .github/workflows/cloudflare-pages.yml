@@ -1,0 +1,67 @@
+name: Cloudflare Pages
+
+# Publishes the site to Cloudflare Pages by direct upload, beside the GitHub Pages site that
+# serves timlytle.net (which this does not touch):
+#   - push to master       -> production deploy (https://<project>.pages.dev)
+#   - push to other branch -> preview deploy, and a `postsite/preview` commit status whose
+#                             address is that deployment's own (https://<8 hex>.<project>.pages.dev),
+#                             so an approval in PostSite's chat always shows exactly that commit.
+# Does nothing until the CLOUDFLARE_PAGES_PROJECT variable is set; needs the
+# CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets.
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: cf-pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: vars.CLOUDFLARE_PAGES_PROJECT != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      # What GitHub Pages serves, less the dot folders and the talks build scripts.
+      - name: Collect the site's files
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          rsync -a --exclude '.*' --exclude build ./ "$RUNNER_TEMP/site/"
+
+      # Cloudflare's rule: lowercase, every other character a hyphen. master stays master,
+      # the production branch.
+      - name: Branch alias
+        id: alias
+        run: echo "alias=$(echo "$GITHUB_REF_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g')" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy
+        id: deploy
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy ${{ runner.temp }}/site --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT }} --branch=${{ steps.alias.outputs.alias }} --commit-hash=${{ github.sha }}
+
+      # Only the deployment's own address: a branch alias moves with later pushes.
+      - name: Report the preview
+        if: github.ref_name != 'master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.deploy.outputs.deployment-url }}
+          PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+        run: |
+          if [[ ! "$URL" =~ ^https://[0-9a-f]{8}\.${PROJECT}\.pages\.dev$ ]]; then
+            echo "::error::Expected this deployment's own address, got '$URL'"
+            exit 1
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state=success -f context=postsite/preview -f target_url="$URL" \
+            -f description="Preview of this commit"
+          echo "Preview → $URL" >> "$GITHUB_STEP_SUMMARY"
